@@ -11,6 +11,7 @@ PREV_PROFILE_FILE="/tmp/server_mode_prev_profile"
 PREV_BT_FILE="/tmp/server_mode_prev_bt"
 PREV_TURBO_FILE="/tmp/server_mode_prev_turbo"
 PREV_DIRTY_FILE="/tmp/server_mode_prev_dirty"
+PREV_COLDCAP_FILE="/tmp/server_mode_prev_coldcap"
 LOCK_DIR="/tmp/server_mode_mutex"
 
 # Configuration options:
@@ -94,7 +95,26 @@ activate_server_mode() {
         playerctl -a pause 2>/dev/null || true
     fi
 
-    # 6. Inhibit systemd suspend/sleep on lid-close and idle (spawn in background)
+    # 6. Suspend / stop Coldcap capture daemon so metrics are not collected and CPU sleeps
+    coldcap_state=""
+    if command -v systemctl &>/dev/null && systemctl --user is-active --quiet coldcap.service; then
+        coldcap_state="systemd"
+        systemctl --user stop coldcap.service 2>/dev/null || true
+    fi
+    standalone_coldcap_pids=$(pgrep -x coldcap 2>/dev/null | tr "\n" " " | xargs)
+    if [ -n "$standalone_coldcap_pids" ]; then
+        if [ -n "$coldcap_state" ]; then
+            coldcap_state="${coldcap_state}+pids:${standalone_coldcap_pids}"
+        else
+            coldcap_state="pids:${standalone_coldcap_pids}"
+        fi
+        kill -STOP $standalone_coldcap_pids 2>/dev/null || true
+    fi
+    if [ -n "$coldcap_state" ]; then
+        echo "$coldcap_state" > "$PREV_COLDCAP_FILE"
+    fi
+
+    # 7. Inhibit systemd suspend/sleep on lid-close and idle (spawn in background)
     systemd-inhibit --what=handle-lid-switch:idle:sleep \
                     --who="ServerMode" \
                     --why="Laptop server mode active for background tasks" \
@@ -102,13 +122,13 @@ activate_server_mode() {
     INHIBIT_PID=$!
     echo "$INHIBIT_PID" > "$INHIBIT_PID_FILE"
 
-    # 7. Notify user
+    # 8. Notify user
     notify-send -u normal -t 2500 -a "Server Mode" "Server Mode ACTIVATED" \
-        "• Lid-close sleep inhibited\n• Wi-Fi unthrottled (full performance)\n• Turning display off..." 2>/dev/null || true
+        "• Lid-close sleep inhibited\n• Wi-Fi unthrottled (full performance)\n• Coldcap suspended\n• Turning display off..." 2>/dev/null || true
 
     sleep 0.3
 
-    # 8. Optional lockscreen
+    # 9. Optional lockscreen
     if [ "$LOCK_ON_ACTIVATE" = "true" ]; then
         if command -v hyprlock &>/dev/null && ! pidof hyprlock &>/dev/null; then
             hyprlock </dev/null &>/dev/null &
@@ -116,7 +136,7 @@ activate_server_mode() {
         fi
     fi
 
-    # 9. Turn off displays reliably
+    # 10. Turn off displays reliably
     turn_display_off
 }
 
@@ -163,7 +183,22 @@ deactivate_server_mode() {
         rm -f "$PREV_PROFILE_FILE"
     fi
 
-    # 7. Restore Bluetooth if it was unblocked before
+    # 7. Restore Coldcap capture daemon if it was active before Server Mode
+    if [ -f "$PREV_COLDCAP_FILE" ]; then
+        prev_coldcap=$(cat "$PREV_COLDCAP_FILE" 2>/dev/null)
+        if [[ "$prev_coldcap" == *"systemd"* ]] && command -v systemctl &>/dev/null; then
+            systemctl --user start coldcap.service 2>/dev/null || true
+        fi
+        if [[ "$prev_coldcap" == *"pids:"* ]]; then
+            pids=$(echo "$prev_coldcap" | sed -n "s/.*pids:\([0-9 ]*\).*/\1/p")
+            if [ -n "$pids" ]; then
+                kill -CONT $pids 2>/dev/null || true
+            fi
+        fi
+        rm -f "$PREV_COLDCAP_FILE"
+    fi
+
+    # 8. Restore Bluetooth if it was unblocked before
     if [ -f "$PREV_BT_FILE" ]; then
         prev_bt=$(cat "$PREV_BT_FILE" 2>/dev/null)
         if [ "$prev_bt" = "unblocked" ] && command -v rfkill &>/dev/null; then
@@ -175,9 +210,9 @@ deactivate_server_mode() {
     # Clean active state
     rm -f "$STATE_FILE"
 
-    # 8. Notify user (longer timeout of 4000ms so it is visible upon opening laptop lid)
+    # 9. Notify user (longer timeout of 4000ms so it is visible upon opening laptop lid)
     notify-send -u normal -t 4000 -a "Server Mode" "Server Mode DEACTIVATED" \
-        "• Displays & Waybar restored\n• Lid-close & sleep behaviors restored" 2>/dev/null || true
+        "• Displays & Waybar restored\n• Coldcap resumed\n• Lid-close & sleep behaviors restored" 2>/dev/null || true
 }
 
 # Atomic lock using mkdir with retry (avoids FD inheritance leaks to background daemons)
@@ -226,7 +261,7 @@ case "${1:-toggle}" in
         ;;
     status)
         if is_active; then
-            echo '{"text":"󰒋 Server","class":"active","tooltip":"Server Mode: Active\nLid sleep inhibited\nWi-Fi unthrottled"}'
+            echo '{"text":"󰒋 Server","class":"active","tooltip":"Server Mode: Active\nLid sleep inhibited\nWi-Fi unthrottled\nColdcap suspended"}'
         else
             echo '{"text":"󰌢 Laptop","class":"inactive","tooltip":"Server Mode: Inactive"}'
         fi
